@@ -1,0 +1,5 @@
+case,method,vis_nrmse,short_nrmse,long_nrmse,refit_steps
+M87_L,pixel_TV,0.58006533,0.55382948,1.0000151,250
+M87_L,sky_KAN,0.5314973,0.50032179,0.9999977,30
+local_crescent,pixel_TV,0.63145315,0.63145315,0.987441,250
+local_crescent,sky_KAN,0.64532289,0.64532289,1.0067499,90

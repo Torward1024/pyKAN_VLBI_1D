@@ -1,0 +1,5 @@
+case,method,vis_nrmse,short_nrmse,long_nrmse,refit_steps,image_nrmse,smooth_image_nrmse
+core_jet,pixel_TV,0.090863475,0.031174223,0.16462278,1000,0.36223333,0.082244952
+crescent,pixel_TV,0.12543383,0.037245573,0.31863667,580,0.34748625,0.1562206
+M87_L,pixel_TV,0.39397456,0.37807294,0.65502221,370,,
+local_crescent,pixel_TV,1.1120092,1.1110974,1478.0061,0,,
