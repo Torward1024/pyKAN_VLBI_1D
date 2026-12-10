@@ -8,7 +8,7 @@ import torch
 from scipy.interpolate import RBFInterpolator
 from threadpoolctl import threadpool_limits
 
-from data_preparation import (cross_section, scale_visibility_arrays, select_by_baseline_ranges,
+from data_preparation import (add_noise, cross_section, scale_visibility_arrays, select_by_baseline_ranges,
                               visibility_split_indices)
 from uv_gap_validation import (GapCase, RANGES, SEEDS, SPLIT_SEED, UV, VALIDATION, fit_gap_kan,
                                gap_scores, make_kan, noisy_observations, run_case, slice_case, vis)
@@ -46,6 +46,19 @@ def local_controls(x, z, train, valid, target):
     return {"linear_local": linear, "RBF_local": rbf(target/.1)}, smoothing
 
 
+def flank_predictions(x, z, training, validating, points, seed, device):
+    targets = np.column_stack([z.real, z.imag])
+    data, sx, sy = scale_visibility_arrays(x, targets, training, validating, device)
+    model = make_kan(seed, device, width=(1, 8, 2), grid=4)
+    history = fit_gap_kan(model, data, sy)
+    with torch.no_grad():
+        tensor = torch.as_tensor(sx.transform(points), dtype=torch.float32, device=device)
+        re, im = sy.inverse_transform(model(tensor).cpu().numpy()).T
+    estimates, smoothing = local_controls(x, z, training, validating, points)
+    estimates["KAN_local"] = re + 1j*im
+    return estimates, history["best_step"], smoothing
+
+
 def run_local_slices(source, output, device="cpu"):
     """Use a fixed recipe at 45, 75 and 105 degrees, with three paired noise realisations."""
     output = Path(output)
@@ -68,21 +81,12 @@ def run_local_slices(source, output, device="cpu"):
                     tables.append(scores[scores.region != "all"].assign(angle_deg=angle))
                 observed_noisy = noisy_observations(observed, 10, seed)
                 z = np.where(flip, vis(observed_noisy).conj(), vis(observed_noisy))
-                targets = np.column_stack([z.real, z.imag])
                 for (lo, hi), (region, mask) in zip(ranges, case.regions.items()):
                     training, validating = flank_indices(observed, train, valid, lo, hi)
-                    data, sx, sy = scale_visibility_arrays(x, targets, training, validating, device)
-                    model = make_kan(seed, device, width=(1, 8, 2), grid=4)
-                    history = fit_gap_kan(model, data, sy)
-                    points = xt[mask]
-                    with torch.no_grad():
-                        tensor = torch.as_tensor(sx.transform(points), dtype=torch.float32, device=device)
-                        re, im = sy.inverse_transform(model(tensor).cpu().numpy()).T
-                    estimates, smooth = local_controls(x, z, training, validating, points)
-                    estimates["KAN_local"] = re + 1j*im
+                    estimates, step, smooth = flank_predictions(x, z, training, validating, xt[mask], seed, device)
                     estimates = {m: np.where(flip_test[mask], a.conj(), a) for m, a in estimates.items()}
                     part = GapCase("slice", observed_noisy, hidden.loc[mask], {}, angle=angle)
-                    scores = gap_scores(part, estimates, 10, seed, history["best_step"], smooth)
+                    scores = gap_scores(part, estimates, 10, seed, step, smooth)
                     tables.append(scores.assign(region=region, angle_deg=angle, n_train=len(training),
                                                 n_validation=len(validating), outside_hull=0))
                     if seed == 42:
@@ -98,4 +102,46 @@ def run_local_slices(source, output, device="cpu"):
     result = pd.concat(tables, ignore_index=True)
     result.to_csv(output / "local_by_seed.csv", index=False, float_format="%.9g")
     np.savez_compressed(output / "local_predictions_10pct_seed42.npz", **archive)
+    return result
+
+
+def check_gap_width(source, output, device="cpu"):
+    """Move both edges around 0.55 ED; keep the central targets and measurement noise paired."""
+    centre, widths = .55, (.05, .10, .20)
+    core = (centre-widths[0]/2, centre+widths[0]/2)
+    strip = cross_section(source, .01, 45)[0]
+    held, available, _ = select_by_baseline_ranges(strip, ranges=[RANGES[0], core, RANGES[2]],
+                                                    verbose=False)
+    hidden = held.loc[held.Baseline.between(*core)]
+    train, valid = visibility_split_indices(available, VALIDATION, SPLIT_SEED)
+    radius = available.Baseline.to_numpy()
+    beyond_widest = (radius < centre-widths[-1]/2) | (radius > centre+widths[-1]/2)
+    # One noise draw for each available coordinate. No target in the widest gap sets its scale.
+    reference = available.iloc[train[beyond_widest[train]]]
+    x, flip = strip_coordinate(available, 45)
+    target, reverse = strip_coordinate(hidden, 45)
+    case = GapCase("slice_width", available, hidden, {}, angle=45)
+    tables = []
+    example = {"source_row": hidden.source_row.to_numpy()}
+    with threadpool_limits(limits=1):
+        for seed in SEEDS:
+            noisy = add_noise(available, 10, 10, seed, reference=reference)
+            z = np.where(flip, vis(noisy).conj(), vis(noisy))
+            for width in widths:
+                low, high = centre-width/2, centre+width/2
+                allowed = (radius >= .30) & (radius <= .80) & ((radius < low) | (radius > high))
+                tr, va = train[allowed[train]], valid[allowed[valid]]
+                estimates, step, smoothing = flank_predictions(x, z, tr, va, target, seed, device)
+                estimates = {m: np.where(reverse, a.conj(), a) for m, a in estimates.items()}
+                scores = gap_scores(case, estimates, 10, seed, step, smoothing)
+                tables.append(scores.assign(width_ED=width, n_train=len(tr), n_validation=len(va),
+                                            left_edge_ED=radius[tr][radius[tr]<low].max(),
+                                            right_edge_ED=radius[tr][radius[tr]>high].min()))
+                if seed == 42:
+                    example.update({f"w{width:.2f}_{m}": a for m, a in estimates.items()})
+            print(f"Three widths at seed {seed} complete", flush=True)
+    result = pd.concat(tables, ignore_index=True)
+    output = Path(output)
+    result.to_csv(output / "width_by_seed.csv", index=False, float_format="%.9g")
+    np.savez_compressed(output / "width_predictions_10pct_seed42.npz", **example)
     return result

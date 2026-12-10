@@ -247,6 +247,38 @@ def plot_local_slice_profiles(source, archive):
     return fig
 
 
+def plot_slice_widths(source, archive):
+    """Show amplitude and wrapped phase errors on identical targets as the gap widens."""
+    frame = source.set_index("source_row").loc[archive["source_row"]]
+    order = np.argsort(frame.Baseline.to_numpy())
+    frame = frame.iloc[order]
+    r = frame.Baseline.to_numpy()
+    truth = frame.Re.to_numpy() + 1j*frame.Im.to_numpy()
+    # At 45 degrees U < 0 identifies the opposite ray of this narrow strip.
+    sign = np.where(frame.U.to_numpy() < 0, -1, 1)
+    fig, axes = plt.subplots(2, 3, figsize=(10.4, 5.15), sharex=True, sharey="row", layout="constrained")
+    for (ax, phase_ax), width in zip(axes.T, (.05, .10, .20)):
+        ax.scatter(r, abs(truth), s=26, facecolors="none", edgecolors="#172936", label="Скрытый эталон")
+        for method, label, marker, colour in [("RBF_local", "RBF по краям", "o", "#158988"),
+                                                ("KAN_local", "KAN по краям", "x", "#bd4829")]:
+            z = archive[f"w{width:.2f}_{method}"][order]
+            ax.plot(r, abs(z), marker=marker, ms=4, lw=1.1, color=colour, label=label)
+            error = sign*np.angle(z*truth.conj(), deg=True)
+            phase_ax.plot(r, error, marker=marker, linestyle="none", ms=4.5, color=colour)
+        phase_ax.axhline(0, color="#172936", lw=.85)
+        phase_ax.set(xlabel="Длина проекции базы, ED", ylim=(-185, 185), yticks=[-180, -90, 0, 90, 180])
+        ax.set_title(f"Вырез шириной {width:.2f} ED")
+        ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
+        ax.grid(alpha=.17)
+        phase_ax.grid(alpha=.17)
+    axes[0, 0].set_ylabel("|V|, единицы CREST")
+    axes[1, 0].set_ylabel("Ошибка фазы, градусы")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncols=3, frameon=False)
+    fig.suptitle("Видность в одних и тех же точках вокруг 0,55 ED · сечение 45° · шум 10% · seed 42")
+    return fig
+
+
 def plot_full_uv_grid(source, archive, grid):
     """Compare co-located hidden measurements and the filled regular visibility grid."""
     from matplotlib.colors import LogNorm, ListedColormap
