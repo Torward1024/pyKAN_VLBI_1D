@@ -11,7 +11,7 @@ from threadpoolctl import threadpool_limits
 from data_preparation import (add_noise, cross_section, scale_visibility_arrays, select_by_baseline_ranges,
                               visibility_split_indices)
 from uv_gap_validation import (GapCase, RANGES, SEEDS, SPLIT_SEED, UV, VALIDATION, fit_gap_kan,
-                               gap_scores, make_kan, noisy_observations, run_case, slice_case, vis)
+                               gap_scores, make_kan, noisy_observations, predict_kan, run_case, slice_case, vis)
 
 
 def strip_coordinate(frame, angle):
@@ -19,6 +19,20 @@ def strip_coordinate(frame, angle):
     radians = np.deg2rad(angle)
     signed = frame[UV].to_numpy() @ np.array([np.cos(radians), np.sin(radians)])
     return abs(signed)[:, None], signed < 0
+
+
+def predict_slice_line(model, scaler_x, scaler_y, angle, ranges=RANGES, points_per_gap=201):
+    """Predict complex visibilities on the centre line of every gap, on both signed rays."""
+    radius = np.concatenate([np.linspace(lo, hi, points_per_gap) for lo, hi in ranges])
+    signed = np.r_[-radius[::-1], radius]
+    theta = np.deg2rad(angle)
+    line = pd.DataFrame({"U": signed*np.cos(theta), "V": signed*np.sin(theta),
+                         "Baseline": abs(signed), "Projected_ED": signed})
+    line["Alpha"] = np.arctan2(line.V, line.U)
+    z = predict_kan(model, line, scaler_x, scaler_y)
+    line["Re_KAN"], line["Im_KAN"] = z.real, z.imag
+    line["Amplitude_KAN"], line["Phase_deg_KAN"] = abs(z), np.angle(z, deg=True)
+    return line
 
 
 def flank_indices(observed, train, valid, lo, hi):
