@@ -691,7 +691,7 @@ def plot_residuals_analysis(filtered_data, results_amplitude, results_phase,
     results_phase = np.asarray(results_phase).flatten()
     
     # calculate phase residuals
-    phase_residuals = filtered_data[phase_col] - results_phase
+    phase_residuals = (filtered_data[phase_col] - results_phase + np.pi) % (2 * np.pi) - np.pi
     rmse_phase = np.sqrt(np.mean(phase_residuals ** 2))
     mae_phase = np.mean(np.abs(phase_residuals))
     

@@ -1,6 +1,37 @@
 import numpy as np
 import pandas as pd
 
+
+def fold_uv(uv):
+    """Map each baseline and its reflection to the same half of the uv plane."""
+    uv = np.asarray(uv)
+    reverse = (uv[:, 0] < 0) | ((uv[:, 0] == 0) & (uv[:, 1] < 0))
+    return np.where(reverse[:, None], -uv, uv), reverse
+
+
+def prepare_visibility_split(data, test_size, seed, device):
+    """Group nearby and reflected baselines, then fit both scalers on training rows."""
+    import torch
+    from sklearn.model_selection import GroupShuffleSplit
+    from sklearn.preprocessing import StandardScaler
+
+    features = data[['U', 'V', 'Baseline', 'Alpha']].to_numpy()
+    targets = data[['Re', 'Im']].to_numpy()
+    uv, _ = fold_uv(features[:, :2])
+    # The exploratory tables express baselines in Earth diameters.
+    _, groups = np.unique(np.floor(uv / 0.05), axis=0, return_inverse=True)
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+    train, validation = next(splitter.split(features, groups=groups))
+    scaler_x = StandardScaler().fit(features[train])
+    scaler_y = StandardScaler().fit(targets[train])
+    result = {}
+    for name, rows in [('train', train), ('test', validation)]:
+        result[name + '_input'] = torch.as_tensor(
+            scaler_x.transform(features[rows]), dtype=torch.float32, device=device)
+        result[name + '_label'] = torch.as_tensor(
+            scaler_y.transform(targets[rows]), dtype=torch.float32, device=device)
+    return result, scaler_x, scaler_y
+
 def generate_uniform_uv_grid(dataset, num_u=50, num_v=50, u_col='U', v_col='V',
                             baseline_col='Baseline', alpha_col='Alpha'):
     """
@@ -108,7 +139,7 @@ def calculate_features(dataset, u_col='U', v_col='V',
     ------
     Baseline = sqrt(U^2 + V^2)
     Amplitude = sqrt(Re^2 + Im^2)
-    Phase = atan(Im/Re)
+    Phase = atan2(Im, Re)
     """
     # work with copy if not inplace
     if not inplace:
@@ -125,11 +156,11 @@ def calculate_features(dataset, u_col='U', v_col='V',
     # сalculate amplitude
     dataset_v[amplitude_col] = np.sqrt(dataset_v[re_col]**2 + dataset_v[im_col]**2)
 
-    # сalculate amplitude
+    # calculate phase
     dataset_v[phase_col] = np.arctan2(dataset_v[im_col], dataset_v[re_col])
 
     if sort_baselines:
-        dataset_v.sort_values('Baseline').reset_index(drop=True)
+        dataset_v.sort_values(baseline_col, kind='stable', inplace=True, ignore_index=True)
     
     if not inplace:
         return dataset_v
