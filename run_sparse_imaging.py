@@ -187,9 +187,9 @@ def evaluate(name, target, truth, cells, matrix, axis, folds, steps, methods=MET
 def plot_maps(axis, uv, folds, maps, gaussian_sigma=None):
     fig, axes = plt.subplots(len(maps), 3, figsize=(10.2, 2.95*len(maps)), squeeze=False,
                              layout="constrained")
-    title = f"Full-data reconstructions with common Gaussian smoothing (FWHM {SMOOTH_FWHM} /ED)"
+    title = f"Full-data reconstructions with common Gaussian smoothing (FWHM {SMOOTH_FWHM} λ/D⊕)"
     if gaussian_sigma is not None:
-        title += f"\nExtended sky model with Gaussian component width σ = {gaussian_sigma} /ED"
+        title += f"\nExtended sky model with Gaussian component width σ = {gaussian_sigma} λ/D⊕"
     fig.suptitle(title)
     dx = axis[1] - axis[0]
     extent = (axis[0]-dx/2, axis[-1]+dx/2) * 2
@@ -209,7 +209,7 @@ def plot_maps(axis, uv, folds, maps, gaussian_sigma=None):
             else:
                 im = ax.imshow(smoothed(images[key], axis), origin="lower", extent=extent,
                                vmin=0, vmax=vmax, cmap="inferno", interpolation="nearest")
-                ax.set(xlabel="l (1/ED)", ylabel="m (1/ED)", title=f"{names[name]} · {title}")
+                ax.set(xlabel="l (λ/D⊕)", ylabel="m (λ/D⊕)", title=f"{names[name]} · {title}")
         fig.colorbar(im, ax=row[-2:], shrink=0.78, label="Flux / pixel")
     return fig
 
