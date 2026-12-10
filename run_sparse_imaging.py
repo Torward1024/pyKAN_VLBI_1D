@@ -11,7 +11,7 @@ from scipy.ndimage import gaussian_filter
 from scipy.special import chndtr, j1
 from threadpoolctl import threadpool_limits
 
-from vlbi_imaging import ImageProblem, UVCells, fit_uv_kan, nrmse, sky_axis
+from vlbi_imaging import ImageProblem, UVCells, fit_uv_kan, gaussian_pixel_flux, nrmse, sky_axis
 
 
 SEED = 42
@@ -125,26 +125,30 @@ def score(target, pred, long_mask):
             "long_nrmse": nrmse(pred[long_mask], target[long_mask])}
 
 
-def fit_fold(target, cells, matrix, axis, folds, fold, steps):
+METHODS = ("uv_KAN", "pixel_TV", "sky_KAN")
+
+
+def fit_fold(target, cells, matrix, axis, folds, fold, steps, methods=METHODS):
     test = folds == fold
     valid = folds == (fold + 1) % (folds.max() + 1)
     train = ~(test | valid)
     problem = ImageProblem(matrix, target, cells.centres, axis, train, valid)
-    fits = {
-        "uv_KAN": fit_uv_kan(cells.centres, target, train, valid, steps=steps),
-        "pixel_TV": problem.fit_pixels(steps),
-        "sky_KAN": problem.fit_kan(steps=steps),
-    }
+    fits = {}
+    if "uv_KAN" in methods:
+        fits["uv_KAN"] = fit_uv_kan(cells.centres, target, train, valid, steps=steps)
+    if "pixel_TV" in methods:
+        fits["pixel_TV"] = problem.fit_pixels(steps)
+    if "sky_KAN" in methods:
+        fits["sky_KAN"] = problem.fit_kan(steps=steps)
     return fits, train, valid, test
 
 
-def evaluate(name, target, truth, cells, matrix, axis, folds, steps):
-    methods = ["uv_KAN", "pixel_TV", "sky_KAN"]
+def evaluate(name, target, truth, cells, matrix, axis, folds, steps, methods=METHODS):
     out_of_fold = {m: np.zeros_like(target) for m in methods}
     records = []
     long = np.linalg.norm(cells.centres, axis=1) > 1
     for fold in range(folds.max() + 1):
-        fits, train, valid, test = fit_fold(target, cells, matrix, axis, folds, fold, steps)
+        fits, train, valid, test = fit_fold(target, cells, matrix, axis, folds, fold, steps, methods)
         for method, fit in fits.items():
             image = None if method == "uv_KAN" else fit.values
             pred = fit.values[test] if image is None else matrix[test] @ image.ravel()
@@ -180,10 +184,13 @@ def evaluate(name, target, truth, cells, matrix, axis, folds, steps):
     return details, pd.DataFrame(summary), images
 
 
-def plot_maps(axis, uv, folds, maps):
+def plot_maps(axis, uv, folds, maps, gaussian_sigma=None):
     fig, axes = plt.subplots(len(maps), 3, figsize=(10.2, 2.95*len(maps)), squeeze=False,
                              layout="constrained")
-    fig.suptitle(f"Full-data reconstructions with common Gaussian smoothing (FWHM {SMOOTH_FWHM} /ED)")
+    title = f"Full-data reconstructions with common Gaussian smoothing (FWHM {SMOOTH_FWHM} /ED)"
+    if gaussian_sigma is not None:
+        title += f"\nExtended sky model with Gaussian component width σ = {gaussian_sigma} /ED"
+    fig.suptitle(title)
     dx = axis[1] - axis[0]
     extent = (axis[0]-dx/2, axis[-1]+dx/2) * 2
     names = {"core_jet": "Core + jet", "crescent": "Crescent",
@@ -207,22 +214,40 @@ def plot_maps(axis, uv, folds, maps):
     return fig
 
 
-def run(geometry="demo", data_dir=Path("data"), output=Path("results/demo"), steps=250):
+def run(geometry="demo", data_dir=Path("data"), output=None, steps=250, pixel_only=False,
+        wide_field=False):
     if steps < 1:
         raise ValueError("steps must be positive")
+    if output is None:
+        output = Path("results") / geometry
+        if wide_field:
+            output = output / "wide_field"
+        if pixel_only:
+            output = output / f"pixel_{steps}"
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
-    axis = sky_axis()
+    if wide_field and geometry != "radioastron":
+        raise ValueError("The extended-source check uses the supplied RadioAstron tables")
+    axis = sky_axis(fov=12.0) if wide_field else sky_axis()
     cells, cases = datasets(geometry, data_dir, axis)
     folds = cells.spatial_folds()
-    matrix = cells.fourier_matrix(axis)
+    sigma = 0.5 if wide_field else None
+    matrix = cells.fourier_matrix(axis, gaussian_sigma=sigma)
+    methods = METHODS
+    if wide_field:
+        cases = {name: pair for name, pair in cases.items() if pair[1] is None}
+        methods = ("pixel_TV", "sky_KAN")
+    if pixel_only:
+        methods = ("pixel_TV",)
     print(f"{len(cells.reverse)} rows, {len(cells.unique)} unique canonical uv, "
           f"{len(cells.keys)} cells, {len(np.unique(cells.keys//5, axis=0))} blocks", flush=True)
     details, summaries, maps = [], [], {}
     with threadpool_limits(limits=1):
         for name, (target, truth) in cases.items():
             detail, overall, maps[name] = evaluate(name, target, truth, cells, matrix, axis,
-                                                    folds, steps)
+                                                    folds, steps, methods)
+            if wide_field:
+                maps[name] = {m: gaussian_pixel_flux(im, axis, sigma) for m, im in maps[name].items()}
             details.append(detail)
             summaries.append(overall)
     output.mkdir(parents=True, exist_ok=True)
@@ -232,9 +257,10 @@ def run(geometry="demo", data_dir=Path("data"), output=Path("results/demo"), ste
     summary.to_csv(output / "summary.csv", index=False, float_format="%.8g")
     np.savez_compressed(output / "maps.npz", axis=axis, **{
         f"{case}_{method}": img for case, images in maps.items() for method, img in images.items()})
-    fig = plot_maps(axis, cells.centres, folds, maps)
-    fig.savefig(output / "comparison.png", dpi=150)
-    plt.close(fig)
+    if not pixel_only:
+        fig = plot_maps(axis, cells.centres, folds, maps, gaussian_sigma=sigma)
+        fig.savefig(output / "comparison.png", dpi=150)
+        plt.close(fig)
     return summary
 
 
@@ -244,6 +270,11 @@ if __name__ == "__main__":
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--steps", type=int, default=250)
+    parser.add_argument("--pixel-only", action="store_true",
+                        help="Run the nonnegative pixel solver alone for a convergence check")
+    parser.add_argument("--wide-field", action="store_true",
+                        help="Test a diffuse sky of Gaussian components on the two supplied tables")
     args = parser.parse_args()
-    output = args.output or Path("results") / args.geometry
-    print(run(args.geometry, args.data_dir, output, args.steps).round(4).to_string(index=False))
+    summary = run(args.geometry, args.data_dir, args.output, args.steps, args.pixel_only,
+                  args.wide_field)
+    print(summary.round(4).to_string(index=False))

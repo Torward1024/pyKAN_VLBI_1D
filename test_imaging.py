@@ -7,7 +7,7 @@ import pandas as pd
 from data_preparation import calculate_features, fold_uv, prepare_visibility_split
 from data_visualization import plot_residuals_analysis
 from run_sparse_imaging import analytic_visibilities, reference_image, toy_tracks
-from vlbi_imaging import UVCells, sky_axis
+from vlbi_imaging import UVCells, gaussian_pixel_flux, sky_axis
 
 
 class ImagingTests(unittest.TestCase):
@@ -44,6 +44,21 @@ class ImagingTests(unittest.TestCase):
         for name in ["crescent", "core_jet"]:
             self.assertAlmostEqual(reference_image(name, sky_axis()).sum(), 1., delta=.002)
             self.assertAlmostEqual(analytic_visibilities(name, np.zeros((1, 2)))[0], 1.)
+
+    def test_continuous_gaussian_atom(self):
+        axis = sky_axis(fov=12.)
+        sigma = .5
+        uv = np.array([[0., 0.], [.25, -.15], [-.25, .15], [5., 2.]])
+        cells = UVCells(uv)
+        flux = np.zeros((len(axis), len(axis)))
+        flux[21, 26] = 2.
+        phase = -2j * np.pi * (uv[:, 0] * axis[26] + uv[:, 1] * axis[21])
+        expected = 2 * np.exp(phase - 2 * (np.pi*sigma)**2 * (uv**2).sum(axis=1))
+        np.testing.assert_allclose(cells.fourier_matrix(axis, sigma) @ flux.ravel(),
+                                   cells.observed(expected), atol=1e-7)
+        image = gaussian_pixel_flux(flux, axis, sigma)
+        self.assertAlmostEqual(image.sum(), 2.)
+        self.assertEqual(np.unravel_index(image.argmax(), image.shape), (21, 26))
 
     def test_exploratory_split_and_feature_order(self):
         uv = np.array([[.3, .1], [.19, .4], [.2, .3], [.6, -.6], [.9, .8]])

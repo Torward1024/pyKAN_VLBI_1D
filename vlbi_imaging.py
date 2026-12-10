@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from kan import KAN
 from scipy.optimize import minimize
+from scipy.special import ndtr
 from sklearn.preprocessing import StandardScaler
 
 from data_preparation import fold_uv
@@ -67,18 +68,26 @@ class UVCells:
             offset += len(group)
         return assignment[block_id]
 
-    def fourier_matrix(self, axis):
-        """Cell-averaged DFT for flux per square, piecewise-constant sky pixel."""
+    def fourier_matrix(self, axis, gaussian_sigma=None):
+        """Exact cell-averaged transform of unit-flux square pixels or Gaussian atoms."""
         dx = axis[1] - axis[0]
-        if np.max(np.abs(self.unique)) > 0.5 / dx:
+        if gaussian_sigma is None and np.max(np.abs(self.unique)) > 0.5 / dx:
             raise ValueError("Pixel size undersamples the largest u or v coordinate")
+        if gaussian_sigma is not None and gaussian_sigma <= 0:
+            raise ValueError("Gaussian width must be positive")
+
+        def response(frequency):
+            if gaussian_sigma is None:
+                return np.sinc(frequency * dx)
+            return np.exp(-2 * np.pi**2 * (gaussian_sigma * frequency)**2)
+
         order = np.argsort(self.cell_id, kind="stable")
         groups = np.split(order, np.cumsum(self.cell_count)[:-1])
         matrix = np.empty((len(groups), len(axis) ** 2), dtype=np.complex64)
         for row, indices in enumerate(groups):
             u, v = self.unique[indices].T
-            ex = np.exp(-2j * np.pi * u[:, None] * axis) * np.sinc(u * dx)[:, None]
-            ey = np.exp(-2j * np.pi * v[:, None] * axis) * np.sinc(v * dx)[:, None]
+            ex = np.exp(-2j * np.pi * u[:, None] * axis) * response(u)[:, None]
+            ey = np.exp(-2j * np.pi * v[:, None] * axis) * response(v)[:, None]
             kernel = np.einsum("ny,nx->yx", ey, ex) / len(indices)
             matrix[row] = kernel.ravel()
         return matrix
@@ -87,6 +96,14 @@ class UVCells:
 def sky_axis(pixels=48, fov=3.6):
     """Pixel centres in units reciprocal to the native u and v units."""
     return (np.arange(pixels) - (pixels - 1) / 2) * (fov / pixels)
+
+
+def gaussian_pixel_flux(weights, axis, sigma):
+    """Integrate the continuous Gaussian sky over displayed pixels, including edge losses."""
+    delta = axis[:, None] - axis[None, :]
+    half = (axis[1] - axis[0]) / 2
+    mass = ndtr((delta + half) / sigma) - ndtr((delta - half) / sigma)
+    return mass @ weights @ mass.T
 
 
 def nrmse(prediction, target):
