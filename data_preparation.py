@@ -281,7 +281,7 @@ def select_by_baseline_ranges(dataset, baseline_col='Baseline',
     if baseline_col not in dataset.columns:
         raise KeyError(f"Column '{baseline_col}' not found")
     
-    # Initialize
+    # initialize
     baseline_mask = pd.Series(False, index=dataset.index)
     selected_ranges = []
     
@@ -305,7 +305,7 @@ def select_by_baseline_ranges(dataset, baseline_col='Baseline',
         if min_size <= 0 or max_size <= 0:
             raise ValueError("Range sizes must be positive")
         if min_size > max_size:
-            min_size, max_size = max_size, min_size  # Auto-correct
+            min_size, max_size = max_size, min_size  # auto-correct
         
         # calculate maximum possible ranges
         max_possible_ranges = int(baseline_span / (min_size + min_gap))
@@ -329,7 +329,7 @@ def select_by_baseline_ranges(dataset, baseline_col='Baseline',
             range_size = rng.uniform(min_size, max_size)
             start = rng.uniform(baseline_min, baseline_max - range_size)
             end = start + range_size
-            end = min(end, baseline_max)  # Ensure within bounds
+            end = min(end, baseline_max)  # ensure within bounds
             
             # check for overlaps if required
             if ensure_non_overlapping:
