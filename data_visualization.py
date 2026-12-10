@@ -1,6 +1,295 @@
 import matplotlib.pyplot as plt
 import numpy as np
 
+
+def plot_crest_slice_gaps(case, predictions, noise=10, seed=42):
+    """Compare both quadratures to withheld truth on the original radial cuts."""
+    from data_preparation import visibility_split_indices
+    from uv_gap_validation import noisy_observations, vis, SPLIT_SEED, VALIDATION
+
+    noisy = noisy_observations(case.observed, noise, seed)
+    train, valid = visibility_split_indices(noisy, VALIDATION, SPLIT_SEED)
+    seen, testing = vis(noisy), vis(case.hidden)
+
+    def fold_for_display(values, frame):
+        return np.where(frame.U.to_numpy() < 0, values.conj(), values) * 1000
+
+    seen = fold_for_display(seen, noisy)
+    truth, kan, rbf = [fold_for_display(z, case.hidden) for z in
+                       (testing, predictions["KAN"], predictions["RBF"])]
+    fig, axes = plt.subplots(2, len(case.regions), figsize=(11.2, 5.7), layout="constrained")
+    for col, (label, mask) in enumerate(case.regions.items()):
+        lo, hi = map(float, label.split("-"))
+        for row, component in enumerate(("real", "imag")):
+            ax = axes[row, col]
+            ax.axvspan(lo, hi, color="#f6eabe", alpha=.64)
+            for idx, colour, caption in [(train, "#5f6976", "Обучение"),
+                                         (valid, "#b8bec5", "Валидация")]:
+                near = idx[noisy.Baseline.to_numpy()[idx] > lo - .04]
+                near = near[noisy.Baseline.to_numpy()[near] < hi + .04]
+                ax.scatter(noisy.Baseline.iloc[near], getattr(seen, component)[near], s=8,
+                           color=colour, label=caption)
+            x = case.hidden.Baseline.to_numpy()[mask]
+            ax.scatter(x, getattr(truth, component)[mask], s=19, facecolors="none",
+                       edgecolors="#151922", linewidths=.7, label="Скрытый эталон")
+            ax.scatter(x, getattr(rbf, component)[mask], s=8, color="#158988",
+                       alpha=.75, label="RBF")
+            ax.scatter(x, getattr(kan, component)[mask], s=12, marker="x", linewidths=.85,
+                       color="#c34428", label="KAN")
+            ax.set_xlim(lo-.04, hi+.04)
+            ax.grid(alpha=.16)
+            if col == 0:
+                ax.set_ylabel(("Re V" if row == 0 else "Im V") + "  (×10⁻³)")
+            if row == 0:
+                ax.set_title(f"{lo:.2f}–{hi:.2f} ED  ·  n = {mask.sum()}")
+            else:
+                ax.set_xlabel("Длина проекции базы, ED")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncols=5, frameon=False)
+    fig.suptitle(f"CREST · срез 45° · шум {noise}% · seed {seed}\n"
+                 "Жёлтым показаны вырезы. Отражённые точки приведены к одной полуплоскости.")
+    return fig
+
+
+def plot_crest_plane_gaps(cases, examples):
+    """Coverage, true and predicted real and imaginary visibilities inside the holes."""
+    from data_preparation import visibility_split_indices
+    from uv_gap_validation import SPLIT_SEED, VALIDATION, UV, vis
+
+    fig, axes = plt.subplots(len(cases), 5, figsize=(14.7, 3.15*len(cases)+.2),
+                             layout="constrained", squeeze=False)
+    for row, case in zip(axes, cases):
+        obs, hidden = case.observed, case.hidden
+        tr, _ = visibility_split_indices(obs, VALIDATION, SPLIT_SEED)
+        uv, xy = obs.iloc[tr][UV].to_numpy(), hidden[UV].to_numpy()
+        truth, predicted = vis(hidden)*1000, examples[case.name]["KAN"]*1000
+        if case.name in ("RA_tracks", "RA_annuli"):
+            xy, uv = np.vstack([xy, -xy]), np.vstack([uv, -uv])
+            truth, predicted = np.r_[truth, truth.conj()], np.r_[predicted, predicted.conj()]
+            title = "Треки Радиоастрона" if case.name == "RA_tracks" else "Три скрытых кольца"
+            xlim, ylim = (-1, 1), (-1, 1)
+        else:
+            # Zoom to the positive-u copy of this reflected pair of holes.
+            pad = .065
+            xlim = (xy[:, 0].min()-pad, xy[:, 0].max()+pad)
+            ylim = (xy[:, 1].min()-pad, xy[:, 1].max()+pad)
+            title = "Круглый вырез"
+        row[0].scatter(*xy.T, s=2, color="#e6a37a", label="Скрыто", rasterized=True)
+        row[0].scatter(*uv.T, s=5, color="#244a65", label="Обучение", rasterized=True)
+        row[0].legend(loc="upper right", fontsize=7, markerscale=1.7)
+        row[0].set_title(title)
+        for axes_pair, comp, label in [(row[1:3], "real", "Re"), (row[3:5], "imag", "Im")]:
+            bound = max(abs(getattr(truth, comp)).max(), abs(getattr(predicted, comp)).max())
+            for ax, values, kind in zip(axes_pair, (truth, predicted), ("Эталон", "KAN")):
+                art = ax.scatter(*xy.T, c=getattr(values, comp), s=3, vmin=-bound, vmax=bound,
+                                 cmap="RdBu_r", linewidths=0, rasterized=True)
+                ax.set_title(f"{kind} · {label}")
+            fig.colorbar(art, ax=axes_pair.tolist(), shrink=.66, label="×10⁻³")
+        for ax in row:
+            ax.set(xlim=xlim, ylim=ylim, aspect="equal", xlabel="u, ED")
+        row[0].set_ylabel("v, ED")
+    fig.suptitle("CREST · предсказание внутри двумерных дыр · шум 10% · seed 42")
+    return fig
+
+
+def plot_crest_gap_noise(summary, panels):
+    """Median error and full range of the three repeated fits in each withheld region."""
+    fig, axes = plt.subplots(1, len(panels), figsize=(3.25*len(panels), 3.6),
+                             squeeze=False, layout="constrained")
+    colours = {"KAN": "#c34428", "RBF": "#158988", "linear": "#5f6976"}
+    for ax, (case, region, title) in zip(axes[0], panels):
+        part = summary[(summary.case == case) & (summary.region == region)]
+        for method, colour in colours.items():
+            p = part[part.method == method].sort_values("noise_pct")
+            ax.fill_between(p.noise_pct, p.minimum, p.maximum, color=colour, alpha=.14)
+            ax.plot(p.noise_pct, p["median"], "o-", color=colour, label=method, markersize=4)
+        ax.axhline(1, color="black", ls=":", lw=.9)
+        ax.set(title=title, xlabel="Шум, %", xticks=[0, 10, 20, 30])
+        ax.set_ylim(bottom=0)
+        ax.grid(alpha=.18)
+    axes[0, 0].set_ylabel("Комплексная NRMSE")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncols=3, frameon=False)
+    fig.suptitle("Ошибка внутри дыр · медиана и диапазон по трём seed")
+    return fig
+
+
+def plot_crest_visibility_baseline(case, by_noise, seed=42):
+    """Amplitude versus baseline on the four original noise levels, including the hole edges."""
+    from data_preparation import visibility_split_indices
+    from uv_gap_validation import noisy_observations, vis, VALIDATION, SPLIT_SEED
+
+    fig, axes = plt.subplots(2, 2, figsize=(11, 6.7), sharex=True, sharey=True, layout="constrained")
+    r = case.hidden.Baseline.to_numpy()
+    for ax, (level, prediction) in zip(axes.flat, sorted(by_noise.items())):
+        noisy = noisy_observations(case.observed, level, seed)
+        train, _ = visibility_split_indices(noisy, VALIDATION, SPLIT_SEED)
+        train = train[noisy.Baseline.iloc[train].to_numpy() < .92]
+        ax.scatter(noisy.Baseline.iloc[train], abs(vis(noisy)[train]), s=8, color="#8c949b",
+                   alpha=.65, label="Доступно в обучении")
+        for name in case.regions:
+            low, high = map(float, name.split("-"))
+            ax.axvspan(low, high, color="#f5dd95", alpha=.5, zorder=0)
+        ax.scatter(r, abs(vis(case.hidden)), s=20, facecolors="none", edgecolors="#111820",
+                   linewidths=.75, label="Скрытый эталон")
+        ax.scatter(r, abs(prediction), s=13, color="#ba4128", marker="x", linewidths=.85, label="KAN")
+        ax.set(yscale="log", xlim=(.025, .92), title=f"Шум {level}%")
+        ax.grid(alpha=.18, which="both")
+    for ax in axes[-1]:
+        ax.set_xlabel("Длина проекции базы, ED")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("|V|, единицы CREST")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncols=3, frameon=False)
+    fig.suptitle(f"Видность CREST от проекции базы · сечение {case.angle:g}° · KAN до 60 шагов · seed {seed}")
+    return fig
+
+
+def plot_native_slice_profile(case, native, rbf, level=10, seed=42):
+    """Zoom in on the visibility amplitude at each original gap after the native pyKAN fit."""
+    from data_preparation import visibility_split_indices
+    from uv_gap_validation import noisy_observations, vis, SPLIT_SEED, VALIDATION
+
+    visible = noisy_observations(case.observed, level, seed)
+    train, _ = visibility_split_indices(visible, VALIDATION, SPLIT_SEED)
+    measured = visible.iloc[train]
+    r, target = case.hidden.Baseline.to_numpy(), vis(case.hidden)
+    fig, axes = plt.subplots(1, len(case.regions), figsize=(12, 4.25), layout="constrained")
+    for ax, (bounds, mask) in zip(axes, case.regions.items()):
+        low, high = map(float, bounds.split("-"))
+        near = measured.Baseline.between(low-.035, high+.035)
+        ax.axvspan(low, high, color="#f5dd95", alpha=.5, zorder=0)
+        ax.scatter(measured.Baseline[near], abs(vis(measured)[near]), s=9, color="#7c8892",
+                   alpha=.65, label="Доступно в обучении")
+        ax.scatter(r[mask], abs(target[mask]), s=31, facecolors="none", edgecolors="#111820",
+                   linewidths=.9, label="Скрытый эталон")
+        ax.scatter(r[mask], abs(rbf[mask]), s=9, color="#158988", alpha=.85, label="Сплайн RBF")
+        ax.scatter(r[mask], abs(native[mask]), s=19, color="#ba4128", marker="x",
+                   linewidths=1., label="KAN, выбор по валидации")
+        ax.set(xlabel="Длина проекции базы, ED", yscale="log", xlim=(low-.035, high+.035),
+               title=f"{low:.2f}–{high:.2f} ED · {mask.sum()} точек")
+        ax.grid(alpha=.15, which="both")
+    axes[0].set_ylabel("|V|, единицы CREST")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncols=4, frameon=False)
+    fig.suptitle(f"CREST · видность в трёх вырезах сечения {case.angle:g}° · шум {level}%\n"
+                 f"Штатный L-BFGS pyKAN, до 1 000 шагов · seed {seed}")
+    return fig
+
+
+def plot_full_uv_profile(source, archive):
+    """Show amplitudes of matched out-of-fold samples at all radii and in the central region."""
+    frame = source.set_index("source_row").loc[archive["source_row"]]
+    r = frame.Baseline.to_numpy()
+    truth = np.hypot(frame.Re, frame.Im).to_numpy()
+    kan = abs(archive["KAN"])
+    inside = archive["in_train_hull"]
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.6), layout="constrained")
+    for ax, upper, title in zip(axes, (r.max(), 1.), ("Весь диапазон баз", "Центральная область")):
+        good = inside & (r <= upper)
+        bins = np.linspace(0, upper, 65)
+        grouped = np.digitize(r, bins[1:-1])
+        mid, med_true, med_pred = [], [], []
+        for i in np.unique(grouped[good]):
+            k = np.flatnonzero(good & (grouped == i))
+            take = k[np.linspace(0, len(k)-1, min(30, len(k)), dtype=int)]
+            ax.scatter(r[take], truth[take], s=3, color="#445361", alpha=.17)
+            ax.scatter(r[take], kan[take], s=3, color="#cf613c", alpha=.16)
+            mid.append(np.median(r[k]))
+            med_true.append(np.median(truth[k]))
+            med_pred.append(np.median(kan[k]))
+        ax.plot(mid, med_true, color="#172936", lw=2, label="Скрытый эталон")
+        ax.plot(mid, med_pred, color="#bd4829", lw=2, label="KAN")
+        ax.set(yscale="log", xlabel="Длина проекции базы, ED", ylabel="|V|, единицы CREST",
+               title=title, xlim=(0, upper))
+        ax.grid(alpha=.18)
+    axes[0].legend()
+    fig.suptitle("Вся плоскость CREST · видности в скрытых квадратах · шум 10%\n"
+                 "Точки показывают разброс по направлениям. Линии — медианы в одних и тех же интервалах базы.")
+    return fig
+
+
+def plot_local_slice_profiles(source, archive):
+    """Inspect the same three gaps across three independently fitted slice directions."""
+    from data_preparation import cross_section, select_by_baseline_ranges, visibility_split_indices
+    from uv_gap_validation import RANGES, SPLIT_SEED, VALIDATION, noisy_observations, vis
+
+    fig, axes = plt.subplots(3, 3, figsize=(11.7, 7.6), layout="constrained")
+    for row, angle in zip(axes, (45, 75, 105)):
+        strip = cross_section(source, .01, angle)[0]
+        hidden, observed, _ = select_by_baseline_ranges(strip, ranges=RANGES, verbose=False)
+        np.testing.assert_array_equal(archive[f"a{angle}_source_row"], hidden.source_row)
+        noisy = noisy_observations(observed, 10, 42)
+        train, _ = visibility_split_indices(observed, VALIDATION, SPLIT_SEED)
+        measured = noisy.iloc[train]
+        for ax, (low, high) in zip(row, RANGES):
+            mask = hidden.Baseline.between(low, high).to_numpy()
+            x = hidden.Baseline.to_numpy()[mask]
+            near = measured.Baseline.between(low-.025, high+.025)
+            ax.axvspan(low, high, color="#f5dd95", alpha=.45)
+            ax.scatter(measured.Baseline[near], abs(vis(measured)[near]), c="#7d8992", s=7,
+                       alpha=.55, label="Доступно в обучении")
+            ax.scatter(x, abs(vis(hidden)[mask]), s=23, facecolors="none", edgecolors="#172936",
+                       linewidths=.85, label="Скрытый эталон")
+            ax.scatter(x, abs(archive[f"a{angle}_RBF_local"][mask]), color="#158988", s=8, label="RBF по краям")
+            ax.scatter(x, abs(archive[f"a{angle}_KAN_local"][mask]), color="#bd4829", s=14,
+                       marker="x", linewidths=.8, label="KAN по краям")
+            ax.set(yscale="log", xlim=(low-.025, high+.025))
+            ax.grid(alpha=.17)
+            if angle == 45:
+                ax.set_title(f"{low:.2f}–{high:.2f} ED")
+            if angle == 105:
+                ax.set_xlabel("Длина проекции базы, ED")
+        row[0].set_ylabel(f"{angle}°   |V|, ед. CREST")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncols=4, frameon=False)
+    fig.suptitle("Локальная интерполяция амплитуды в трёх сечениях CREST · шум 10% · seed 42")
+    return fig
+
+
+def plot_full_uv_grid(source, archive, grid):
+    """Compare co-located hidden measurements and the filled regular visibility grid."""
+    from matplotlib.colors import LogNorm, ListedColormap
+    from matplotlib.patches import Patch
+    from uv_gap_validation import vis
+
+    frame = source.set_index("source_row").loc[archive["source_row"]]
+    u, v = frame.U.to_numpy(), frame.V.to_numpy()
+    axis = grid["u"]
+    dx = (axis[1] - axis[0]) / 2
+    edges = np.linspace(axis[0]-dx, axis[-1]+dx, len(axis)+1)
+    extent = (edges[0], edges[-1]) * 2
+    folded_test = (archive["fold"] == 0) & archive["in_train_hull"]
+    n = np.histogram2d(v[folded_test], u[folded_test], bins=(edges, edges))[0]
+
+    def rms_map(values):
+        power = np.histogram2d(v[folded_test], u[folded_test], bins=(edges, edges),
+                               weights=abs(values[folded_test])**2)[0]
+        return np.sqrt(np.divide(power, n, out=np.full_like(n, np.nan), where=n > 0))
+
+    footprint = grid["in_source_hull"]
+    state = np.where(grid["in_train_hull"], grid["is_hidden_tile"].astype(float), 2.)
+    state[~footprint] = np.nan
+    fig, axes = plt.subplots(1, 4, figsize=(13.5, 3.9), layout="constrained")
+    colours = ["#50738b", "#edb27b", "#cfcfd1"]
+    axes[0].imshow(state, cmap=ListedColormap(colours), vmin=0, vmax=2,
+                   extent=extent, origin="lower", interpolation="nearest")
+    axes[0].legend(handles=[Patch(color=c, label=t) for c, t in zip(colours, ("Доступные блоки", "Дыры", "Вне опоры"))],
+                   loc="lower left", fontsize=7)
+    axes[0].set_title("Маска модели №1")
+    norm = LogNorm(vmin=1e-12, vmax=max(abs(vis(frame)).max(), 1e-10), clip=True)
+    fields = [rms_map(vis(frame)), rms_map(archive["KAN"]), abs(grid["V_KAN"])]
+    for ax, field, title in zip(axes[1:], fields,
+                                ("|V| · скрытый эталон", "|V| · KAN в тех же точках", "|V| · KAN на всей сетке")):
+        art = ax.imshow(field, origin="lower", extent=extent, cmap="magma", norm=norm,
+                        interpolation="nearest")
+        ax.set_title(title)
+    for ax in axes:
+        ax.set(xlabel="u, ED", ylabel="v, ED")
+    fig.colorbar(art, ax=axes[1:], label="|V|")
+    fig.suptitle("Заполнение плоскости видностей CREST · квадраты 0,20 × 0,20 ED")
+    return fig
+
 def plot_scatter(x, y, alpha=0.1, size=5, color='blue', 
                  xlabel=None, ylabel=None, title=None, 
                  grid=True, figsize=(13, 5)):

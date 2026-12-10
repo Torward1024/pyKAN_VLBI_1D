@@ -9,19 +9,30 @@ def fold_uv(uv):
     return np.where(reverse[:, None], -uv, uv), reverse
 
 
-def prepare_visibility_split(data, test_size, seed, device):
-    """Group nearby and reflected baselines, then fit both scalers on training rows."""
-    import torch
+def visibility_split_indices(data, test_size, seed):
+    """Group nearby and reflected baselines before assigning train/validation indices."""
     from sklearn.model_selection import GroupShuffleSplit
-    from sklearn.preprocessing import StandardScaler
 
-    features = data[['U', 'V', 'Baseline', 'Alpha']].to_numpy()
-    targets = data[['Re', 'Im']].to_numpy()
-    uv, _ = fold_uv(features[:, :2])
+    uv, _ = fold_uv(data[['U', 'V']].to_numpy())
     # The exploratory tables express baselines in Earth diameters.
     _, groups = np.unique(np.floor(uv / 0.05), axis=0, return_inverse=True)
     splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-    train, validation = next(splitter.split(features, groups=groups))
+    return next(splitter.split(uv, groups=groups))
+
+
+def prepare_visibility_split(data, test_size, seed, device):
+    """Group nearby and reflected baselines, then fit both scalers on training rows."""
+    features = data[['U', 'V', 'Baseline', 'Alpha']].to_numpy()
+    targets = data[['Re', 'Im']].to_numpy()
+    train, validation = visibility_split_indices(data, test_size, seed)
+    return scale_visibility_arrays(features, targets, train, validation, device)
+
+
+def scale_visibility_arrays(features, targets, train, validation, device):
+    """Scale inputs and quadratures using only the specified training rows."""
+    import torch
+    from sklearn.preprocessing import StandardScaler
+
     scaler_x = StandardScaler().fit(features[train])
     scaler_y = StandardScaler().fit(targets[train])
     result = {}
@@ -230,7 +241,7 @@ def cross_section(dataset, delta, alpha_deg, length=None):
     
     return filtered_data, mask, distance
 
-def add_noise(df, re_noise_percent=5, im_noise_percent=5, random_seed=42):
+def add_noise(df, re_noise_percent=5, im_noise_percent=5, random_seed=42, reference=None):
     """
     Add Gaussian noise to the real and imaginary parts of visibility data.
     
@@ -244,6 +255,8 @@ def add_noise(df, re_noise_percent=5, im_noise_percent=5, random_seed=42):
         Noise level for imaginary part as percentage of standard deviation
     random_seed : int, default=42
         Seed for random number generator for reproducible results
+    reference : pd.DataFrame, optional
+        Estimate the two noise scales from these rows (e.g. training data).
     
     Returns:
     --------
@@ -268,8 +281,9 @@ def add_noise(df, re_noise_percent=5, im_noise_percent=5, random_seed=42):
     df_noisy = df.copy()
     
     # calculate standard deviations
-    re_std = df['Re'].std()
-    im_std = df['Im'].std()
+    reference = df if reference is None else reference
+    re_std = reference['Re'].std()
+    im_std = reference['Im'].std()
     
     # calculate noise standard deviations
     re_noise_std = re_std * (re_noise_percent / 100)
